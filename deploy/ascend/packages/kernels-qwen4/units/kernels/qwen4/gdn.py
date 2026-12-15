@@ -5,14 +5,15 @@ import torch
 from kernels.qwen4_gdn import T, Weights, output, project
 
 
-def gdn(x: T, w: Weights, cfg: dict[str, Any], lengths: T, conv: T, state: T) -> T:
+def gdn(x: T, w: Weights, cfg: dict[str, Any], lengths: T, conv: T, state: T,
+        *, host_lengths: tuple[int, ...] | None = None) -> T:
     q, k, v, beta, decay, z = project(x, w, cfg, lengths, conv)
     ratio = v.size(1) // q.size(1)
     q = q.repeat_interleave(ratio, 1) * (q.size(-1) ** -0.5)
     k = k.repeat_interleave(ratio, 1)
     y = torch.empty_like(v)
     starts = lengths.cumsum(0) - lengths
-    for t in range(int(lengths.max())):
+    for t in range(max(host_lengths) if host_lengths else int(lengths.max())):
         active = torch.where(lengths > t)[0]
         idx = starts[active] + t
         prev = state[active] * decay[idx, :, None, None].exp()

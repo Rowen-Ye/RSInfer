@@ -88,6 +88,7 @@ class Backend:
         if extra:
             self.extra = longs(extra)
         self.src, self.dst = longs(src), longs(dst)
+        self.host_counts = tuple(counts)
         self.counts = longs(counts)
         self.starts = self.counts.cumsum(0) - self.counts
         self.fresh = (longs(bases) == 0).unsqueeze(1)
@@ -121,7 +122,8 @@ class Backend:
             conv = buffers["conv"].index_select(0, self.src)
             state = buffers["temporal"].index_select(0, self.src)
             y = self.kernels(self.phase, "qwen4.gdn@1")(
-                self.extend(mixed), w["linear_attn"], cfg, self.counts, conv, state)[:x.size(0)]
+                self.extend(mixed), w["linear_attn"], cfg, self.counts, conv, state,
+                host_lengths=self.host_counts)[:x.size(0)]
             buffers["conv"].index_copy_(0, self.dst, conv)
             buffers["temporal"].index_copy_(0, self.dst, state)
         else:

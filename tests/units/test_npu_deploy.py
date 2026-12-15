@@ -88,3 +88,26 @@ def test_npu_profile_does_not_admit_cuda_kernel_packages(tmp_path: Path) -> None
                            compat=CompatSpec(devices=("cuda",), archs=("sm100",)))
     assert check_compat(npu, profile).compatible
     assert not check_compat(cuda, profile).compatible
+
+
+def test_npu_operator_reports_native_signal_and_checks_peers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal
+    import subprocess
+    from typing import Any
+    from deploy.ascend import validate
+
+    def run(args: tuple[str, ...], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert args[1:4] == ("-u", "-X", "faulthandler")
+        code = -signal.SIGSEGV if args[-1].endswith("test_gdn_npu.py") else 0
+        if code:
+            kwargs["stderr"].write("Fatal Python error: Segmentation fault\n")
+        return subprocess.CompletedProcess(args, code)
+
+    monkeypatch.setattr(validate.subprocess, "run", run)
+    result: dict[str, Any] = {}
+    with pytest.raises(RuntimeError, match="gdn.*SIGSEGV"):
+        validate.check_operators(tmp_path, tmp_path / "engine", result)
+    ops = result["operators"]
+    assert ops["gdn"] == {"returncode": -11, "exit_code": 139, "signal": "SIGSEGV"}
+    assert all(ops[op]["returncode"] == 0 for op in ("ple", "attention", "moe"))
+    assert "Segmentation fault" in (tmp_path / "gdn.log.stderr").read_text()

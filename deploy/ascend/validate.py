@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -42,7 +43,8 @@ def complete(url: str, name: str, prompt: str | list[int], tokens: int, *, refer
     return reply
 
 
-def command(log: Path, *args: str, engine: Path | None = None) -> str:
+def command(log: Path, *args: str, engine: Path | None = None,
+            outcome: dict[str, Any] | None = None) -> str:
     env = os.environ.copy()
     if engine is not None:
         env["PYTHONPATH"] = os.pathsep.join((str(engine), str(ROOT)))
@@ -50,11 +52,37 @@ def command(log: Path, *args: str, engine: Path | None = None) -> str:
     err = log.with_suffix(log.suffix + ".stderr")
     with log.open("w") as out, err.open("w") as stderr:
         proc = subprocess.run(args, cwd=ROOT, env=env, stdout=out, stderr=stderr)
+    if outcome is not None:
+        code = proc.returncode
+        outcome.update(returncode=code, exit_code=128 - code if code < 0 else code)
+        if code < 0:
+            try:
+                outcome["signal"] = signal.Signals(-code).name
+            except ValueError:
+                outcome["signal"] = f"signal {-code}"
     text = log.read_text(errors="replace")
     if proc.returncode:
         detail = err.read_text(errors="replace")[-1800:]
         raise RuntimeError(f"{log.name} failed ({proc.returncode})\n{text[-1800:]}\n{detail}")
     return text
+
+
+def check_operators(out: Path, engine: Path, result: dict[str, Any]) -> None:
+    """Isolate native failures and preserve diagnostics for every numerical check."""
+    outcomes: dict[str, dict[str, Any]] = {}
+    result["operators"] = outcomes
+    failures: list[str] = []
+    for op in ("gdn", "ple", "attention", "moe"):
+        outcome: dict[str, Any] = {}
+        outcomes[op] = outcome
+        try:
+            command(out / f"{op}.log", sys.executable, "-u", "-X", "faulthandler",
+                    str(HERE / f"packages/kernels-qwen4-npu/tests/test_{op}_npu.py"),
+                    engine=engine, outcome=outcome)
+        except RuntimeError:
+            failures.append(f"{op} ({outcome.get('signal', 'exit')} {outcome['exit_code']})")
+    if failures:
+        raise RuntimeError(f"NPU numerical checks failed for {failures}. See their .log and .log.stderr files.")
 
 
 def plans(run: Path, ranks: int, npu: bool) -> list[Path]:
@@ -112,7 +140,7 @@ def run_check(args: argparse.Namespace, result: dict[str, Any]) -> None:
             raise ValueError("--cpu-fixture is only for the miniature test checkpoint")
     result.update(device=device, ranks=ranks, python=sys.version, visible=mask, versions={})
     for name in ("torch", "torch-npu", "transformers", "safetensors", "vllm", "vllm-ascend",
-                 "msgspec", "pyzmq", "cann-ops-transformer", "pytest"):
+                 "msgspec", "pyzmq", "cann-ops-transformer", "fla-npu", "pytest"):
         try:
             result["versions"][name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -127,15 +155,7 @@ def run_check(args: argparse.Namespace, result: dict[str, Any]) -> None:
             *(["--pyright"] if args.pyright else []))
     if npu:
         command(out / "platform.log", sys.executable, "-m", "pytest", "-q", "tests/framework/platforms/ascend_checks.py")
-        failures: list[str] = []
-        for op in ("gdn", "ple", "attention", "moe"):
-            try:
-                command(out / f"{op}.log", sys.executable,
-                        str(HERE / f"packages/kernels-qwen4-npu/tests/test_{op}_npu.py"), engine=ws / "engine")
-            except RuntimeError:
-                failures.append(op)
-        if failures:
-            raise RuntimeError(f"NPU numerical checks failed for {failures}. See their .log and .log.stderr files.")
+        check_operators(out, ws / "engine", result)
     prompts: list[str] = list(PROMPTS) if npu else ["w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14", "w5 w7"]
     if npu:
         # Exercise both the short dense branch and the 2052-token sparse threshold.

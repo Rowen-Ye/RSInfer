@@ -11,7 +11,7 @@ type Weights = dict[str, T]
 
 
 def project(x: T, w: Weights, c: dict[str, Any], lengths: T, conv: T, *,
-            decode_window: bool = False) -> tuple[T, T, T, T, T, T]:
+            decode_window: bool = False, normalize_qk: bool = True) -> tuple[T, T, T, T, T, T]:
     """Left-pad each row with its own history. The tail can include old tokens on a short step."""
     n, width, channels = conv.shape
     qkv = F.linear(x, w["in_proj_qkv.weight"])
@@ -38,7 +38,10 @@ def project(x: T, w: Weights, c: dict[str, Any], lengths: T, conv: T, *,
     q, k, v = qkv.split([keys, keys, values], -1)
 
     def norm(a: T) -> T:
-        a = a.reshape(-1, keys // kd, kd).float()
+        a = a.reshape(-1, keys // kd, kd)
+        if not normalize_qk:
+            return a
+        a = a.float()
         return a * torch.rsqrt(a.square().sum(-1, keepdim=True) + 1e-6)
 
     z = F.linear(x, w["in_proj_z.weight"]).view(-1, values // vd, vd)
