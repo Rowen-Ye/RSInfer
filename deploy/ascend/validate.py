@@ -140,7 +140,7 @@ def run_check(args: argparse.Namespace, result: dict[str, Any]) -> None:
             raise ValueError("--cpu-fixture is only for the miniature test checkpoint")
     result.update(device=device, ranks=ranks, python=sys.version, visible=mask, versions={})
     for name in ("torch", "torch-npu", "transformers", "safetensors", "vllm", "vllm-ascend",
-                 "msgspec", "pyzmq", "cann-ops-transformer", "fla-npu", "pytest"):
+                 "msgspec", "pyzmq", "cann-ops-transformer", "flash-linear-attention-npu-a3", "fla-npu", "pytest"):
         try:
             result["versions"][name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:

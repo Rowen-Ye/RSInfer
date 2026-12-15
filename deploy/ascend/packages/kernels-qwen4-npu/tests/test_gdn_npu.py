@@ -8,14 +8,16 @@ from typing import Any
 import pytest
 import torch
 from kernels.qwen4.gdn import gdn as reference
-from kernels.qwen4_npu.gdn import gdn, prefill_op
+from kernels.qwen4_npu.gdn import decode_metadata, decode_op, gdn, prefill_op
 
 
 @pytest.fixture(autouse=True)
 def clear_fla_selection() -> Iterator[None]:
     prefill_op.cache_clear()
+    decode_op.cache_clear()
     yield
     prefill_op.cache_clear()
+    decode_op.cache_clear()
 
 
 def _case(device: str, *, compare_window: bool = False) -> None:
@@ -31,10 +33,19 @@ def _case(device: str, *, compare_window: bool = False) -> None:
     conv, state = torch.zeros(2, 3, 4096, dtype=torch.bfloat16), torch.zeros(2, 16, 128, 128)
     dc, ds = conv.clone().to(device), state.clone().to(device)
     other_conv, other_state = dc.clone(), ds.clone()
-    for counts in ([19, 6], [1, 1], [65, 1], [1, 1], [1, 1]):
+    for counts in ([19, 6], [1, 1], [65, 1], [1, 1], [1, 1], [1]):
+        # Finish with a real single-request step on the first lane's existing state.
+        n = len(counts)
+        conv, state, dc, ds = conv[:n], state[:n], dc[:n], ds[:n]
+        other_conv, other_state = other_conv[:n], other_state[:n]
+        before = ds.cpu().clone()
         print("GDN starting", counts, flush=True)
         x = torch.randn(sum(counts), 128).bfloat16()
         lens = torch.tensor(counts)
+        if len(x) == n and decode_op() is not None:
+            actual_lengths, slots = decode_metadata(lens.to(device))
+            print("GDN recurrent lengths", actual_lengths.tolist(), "slots", slots.tolist(),
+                  "state dtype", ds.dtype, flush=True)
         actual = gdn(x.to(device), dev, cfg, lens.to(device), dc, ds, host_lengths=tuple(counts))
         if compare_window:
             # Keep the candidate's own history across successive decode steps.
@@ -43,33 +54,66 @@ def _case(device: str, *, compare_window: bool = False) -> None:
                 torch.testing.assert_close(lhs, rhs, rtol=0, atol=0)
         expected = reference(x, w, cfg, lens, conv, state)
         cos = torch.nn.functional.cosine_similarity(expected.float(), actual.float().cpu())
-        state_cos = torch.nn.functional.cosine_similarity(state.flatten(1), ds.cpu().flatten(1))
+        after = ds.cpu()
+        state_cos = torch.nn.functional.cosine_similarity(state.flatten(1), after.flatten(1))
+        lane_cos = [float(row.min()) for row in cos.split(counts)]
+        change = (after - before).abs().flatten(1).amax(1)
+        print("GDN by lane: output", lane_cos, "state", state_cos.tolist(),
+              "state max change", change.tolist(), flush=True)
         print("GDN minimum cosine", float(cos.min()), "state", float(state_cos.min()), flush=True)
+        assert (change > 0).all(), "a GDN test lane did not write back its recurrent state"
         assert float(cos.min()) > .99 and float(state_cos.min()) > .99
         assert torch.isfinite(ds).all() and torch.count_nonzero(ds) > 0
 
 
+def _forbid_builtin(*args: Any, **kwargs: Any) -> None:
+    pytest.fail("do not probe or dispatch the built-in GDN operators on A3")
+
+
 def test_gdn_operator_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Runtime:
-        @staticmethod
-        def npu_chunk_gated_delta_rule(*args: Any, **kwargs: Any) -> None:
-            pytest.fail("the A3 chunk operator can segfault even on a probe")
+    calls: list[int] = []
 
-        @staticmethod
-        def npu_recurrent_gated_delta_rule(q: Any, k: Any, v: Any, state: Any, **kwargs: Any) -> Any:
-            assert kwargs["ssm_state_indices"].tolist() == [0, 1]
-            assert kwargs["actual_seq_lengths"].tolist() == [1, 1]
-            assert state.dtype == q.dtype == k.dtype == v.dtype == torch.bfloat16
-            prev = state.float() * kwargs["g"][:, :, None, None].exp()
-            key = k.float().repeat_interleave(2, 1).unsqueeze(-2)
-            delta = (v.float() - (prev * key).sum(-1)) * kwargs["beta"].unsqueeze(-1)
-            state.copy_(prev + delta.unsqueeze(-1) * key)
-            return ((state.float() * q.float().repeat_interleave(2, 1).unsqueeze(-2)).sum(-1)
-                    * kwargs["scale"]).bfloat16()
+    def recurrent(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, state: torch.Tensor, *,
+                  beta: torch.Tensor, g: torch.Tensor, scale: float, actual_seq_lengths: torch.Tensor,
+                  ssm_state_indices: torch.Tensor) -> torch.Tensor:
+        batch = len(q)
+        calls.append(batch)
+        assert actual_seq_lengths.dtype == ssm_state_indices.dtype == torch.int32
+        assert actual_seq_lengths.tolist() == [0] + [1] * batch
+        assert ssm_state_indices.tolist() == list(range(batch))
+        assert state.dtype == g.dtype == torch.float32
+        assert state.shape == (batch, 16, 128, 128) and state.count_nonzero() > 0
+        assert q.dtype == k.dtype == v.dtype == beta.dtype == torch.bfloat16
+        assert all(a.is_contiguous() for a in (q, k, v, state, g, beta, actual_seq_lengths, ssm_state_indices))
+        assert (g <= 0).all() and (beta >= 0).all() and (beta <= 1).all()
+        assert scale == 128 ** -.5
+        for tensor in (q, k):
+            torch.testing.assert_close(tensor.float().norm(dim=-1), torch.ones(batch, 8), atol=.005, rtol=0.)
+        # Model the FLA in-place contract, including the leading zero in the lengths.
+        slots = ssm_state_indices.long()
+        prev = state[slots] * g[:, :, None, None].exp()
+        key = k.float().repeat_interleave(2, 1).unsqueeze(-2)
+        delta = (v.float() - (prev * key).sum(-1)) * beta.unsqueeze(-1)
+        updated = prev + delta.unsqueeze(-1) * key
+        state.index_copy_(0, slots, updated)
+        return ((updated * q.float().repeat_interleave(2, 1).unsqueeze(-2)).sum(-1) * scale).bfloat16()
 
-    monkeypatch.setitem(sys.modules, "torch_npu", Runtime())
-    monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc", None)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(
+        npu_chunk_gated_delta_rule=_forbid_builtin, npu_recurrent_gated_delta_rule=_forbid_builtin))
+    monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc", SimpleNamespace(recurrent_gated_delta_rule=recurrent))
     _case("cpu", compare_window=True)
+    assert calls == [2] * 6 + [1] * 2
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_decode_without_compatible_fla_never_uses_torch_npu(available: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    def old_api(q: Any, k: Any, v: Any, state: Any, *, required_extra: Any, **kwargs: Any) -> None:
+        pytest.fail("incompatible FLA signature")
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_recurrent_gated_delta_rule=_forbid_builtin))
+    monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc",
+                        SimpleNamespace(recurrent_gated_delta_rule=old_api) if available else None)
+    _case("cpu")
 
 
 @pytest.mark.parametrize("counts", [(19, 6), (1, 65, 128), (129,), (64, 63, 2)])
@@ -171,5 +215,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--compare-window", action="store_true")
     import_module("torch_npu")
-    print("GDN prefill backend:", "fla_npu.chunk64" if prefill_op() is not None else "torch.chunk64", flush=True)
+    prefill = "fla_npu.chunk64" if prefill_op() is not None else "torch.chunk64"
+    print("GDN prefill backend:", prefill, flush=True)
+    print("GDN decode backend:", "fla_npu.recurrent" if decode_op() is not None else prefill, flush=True)
     _case("npu", compare_window=parser.parse_args().compare_window)

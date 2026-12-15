@@ -19,21 +19,53 @@ _FLA_FLAGS = MappingProxyType(dict(
 ))
 
 
+def _resolve_fla(name: str, positional: int, **kwargs: Any) -> Any:
+    """Check the A3 FLA signature without probing any native operator."""
+    try:
+        op = getattr(import_module("fla_npu.ops.ascendc"), name, None)
+    except ImportError:
+        return None
+    if not callable(op):
+        return None
+    try:
+        signature(op).bind(*([None] * positional), **kwargs)
+    except (TypeError, ValueError):
+        return None
+    return op
+
+
 @lru_cache(maxsize=1)
 def prefill_op() -> Any:
     """Never probe torch_npu's native chunk op: it can SIGSEGV before raising a Python exception."""
-    try:
-        fwd = getattr(import_module("fla_npu.ops.ascendc"), "chunk_gated_delta_rule_fwd", None)
-    except ImportError:
-        return None
-    if not callable(fwd):
-        return None
-    try:
-        signature(fwd).bind(None, None, None, None, None, initial_state=None, cu_seqlens=None,
-                            chunk_indices=None, scale=None, **_FLA_FLAGS)
-    except (TypeError, ValueError):
-        return None
-    return fwd
+    return _resolve_fla("chunk_gated_delta_rule_fwd", 5, initial_state=None, cu_seqlens=None,
+                        chunk_indices=None, scale=None, **_FLA_FLAGS)
+
+
+@lru_cache(maxsize=1)
+def decode_op() -> Any:
+    return _resolve_fla("recurrent_gated_delta_rule", 4, beta=None, g=None, scale=None,
+                        actual_seq_lengths=None, ssm_state_indices=None)
+
+
+def decode_metadata(lengths: T) -> tuple[T, T]:
+    # vllm-ascend 9e863d01 gdn_attn_builder._build_actual_seq_lengths:
+    # initial offset zero followed by individual lengths, NOT cumulative ends.
+    indices = torch.arange(len(lengths), device=lengths.device, dtype=torch.int32)
+    return torch.cat((indices[:1], lengths.int())), indices
+
+
+def _recurrent(op: Any, q: T, k: T, v: T, beta: T, decay: T, lengths: T, state: T) -> T:
+    actual, indices = decode_metadata(lengths)
+    # The layer already gathered active and checkpoint lanes into a dense FP32 state.
+    working = state.contiguous()
+    y = op(q.bfloat16().contiguous(), k.bfloat16().contiguous(), v, working,
+           beta=beta.contiguous(), g=decay.contiguous(), scale=q.size(-1) ** -0.5,
+           actual_seq_lengths=actual, ssm_state_indices=indices)
+    if y.shape != v.shape:
+        raise ValueError("unexpected FLA GDN recurrent output layout")
+    if working is not state:
+        state.copy_(working)
+    return y
 
 
 def _fla(fwd: Any, q: T, k: T, v: T, beta: T, decay: T, counts: tuple[int, ...], state: T) -> T:
@@ -105,21 +137,12 @@ def _chunked(q: T, k: T, v: T, beta: T, decay: T, counts: tuple[int, ...], state
 
 def gdn(x: T, w: Weights, cfg: dict[str, Any], lengths: T, conv: T, state: T,
         *, host_lengths: tuple[int, ...] | None = None, decode_window: bool = False) -> T:
-    decode = len(lengths) == x.size(0)
-    fwd = None if decode else prefill_op()
+    recurrent = decode_op() if len(lengths) == x.size(0) else None
+    fwd = prefill_op() if recurrent is None else None
     q, k, v, beta, decay, z = project(x, w, cfg, lengths, conv, decode_window=decode_window,
                                        normalize_qk=fwd is None)
-    if decode:
-        npu = import_module("torch_npu")
-        recurrent = getattr(npu, "npu_recurrent_gated_delta_rule", None)
-        if recurrent is None:
-            recurrent = import_module("fla_npu.ops.ascendc").recurrent_gated_delta_rule
-        indices = torch.arange(len(lengths), device=x.device, dtype=torch.int32)
-        working = state.bfloat16().contiguous()
-        y = recurrent(q.bfloat16().contiguous(), k.bfloat16().contiguous(), v, working,
-                      beta=beta, g=decay, scale=q.size(-1) ** -0.5,
-                      actual_seq_lengths=lengths.int().contiguous(), ssm_state_indices=indices)
-        state.copy_(working)
+    if recurrent is not None:
+        y = _recurrent(recurrent, q, k, v, beta, decay, lengths, state)
     else:
         counts = host_lengths if host_lengths is not None else tuple(lengths.tolist())
         if len(counts) != len(lengths) or min(counts) < 1 or sum(counts) != x.size(0):

@@ -9,6 +9,6 @@
    ```bash
    python deploy/ascend/validate.py --model "$MODEL" --archive "$STOCK" --out "$OUT"
    ```
-   核对 `platform.log` 的三项检查、`result.json` 的 `operators` 和 `gdn.log` 中实际选择的预填充后端。逐步记录五次 GDN 的输入长度、输出及状态余弦，区分预填充与单 token 解码。保留首个失败步骤、退出码、信号和调用栈。不要另行探测已发生段错误的旧算子，不得用 CPU 模拟代替真机结果。
+   核对 `platform.log` 的三项检查、`result.json` 的 `operators` 和 `gdn.log` 中选择的预填充及解码后端。记录 `flash-linear-attention-npu-a3` 版本。核对六步 GDN 每条请求的输出余弦、状态余弦和状态最大变化量。特别检查双请求与单请求 Decode 的长度、槽位及状态类型。保留首个失败步骤、退出码、信号和调用栈。不要另行探测已发生段错误的旧算子，不得用 CPU 模拟代替真机结果。
 5. 逐项验收 14 分片、包测试、GDN/PLE/Attention/MoE 数值、双进程 HCCL、真实 40 层加载、长短输入和采样。核查两个 worker 的最新执行计划为 `npu_eager`、图关闭、实现符合预期。保留两项性能开关的默认关闭状态。仅使用脚本的临时 GDN 标记验证热更新和回滚，核查实际标记、输出 token、身份恢复、PID 和权重重载记录。禁止用单元清单代替权重实际读取证据。
 6. 无论结果如何，检查本次引擎已停止。只恢复本次临时启动的专用容器到原状态，保留源码、日志和工作区。生成中文 `A3复验报告.md`，逐项写 PASS、FAIL、BLOCKED 或 NOT RUN。附复现命令、首个失败位置、与上轮的差异、证据及未覆盖项。未与可信输出对拍时，只报告功能和回归结果。将报告和实际生成的 `result.json`、`report.zip` 复制到 Windows 新目录，核对两端 SHA-256。不得外传日志或认证信息。交付后结束任务。

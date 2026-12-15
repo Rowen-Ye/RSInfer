@@ -59,8 +59,9 @@ python deploy/ascend/validate.py --model "$MODEL" --archive "$STOCK" --out "$OUT
 
 `validate.py` 要求新输出目录。若出现环境或代码错误，保留现场和完整日志，不更改源码、测试门槛或权重。脚本会检查 14 个 safetensors 分片、索引、量化标记、`tokenizer-compat/`、真实 NPU 平台和算子，启动 40 层模型，测试长短请求、采样、GDN 探针热更新及回滚，并停止自己的实例。需要核对完整文件哈希时可以加 `--sha256`，会读取约 49 GB。
 
-- 用 `gdn.log` 确认预填充实际选择的后端。`fla_npu.chunk64` 使用镜像已有的独立 A3 FLA 接口，`torch.chunk64` 使用当前设备上的分块张量运算。后者用于缺少兼容接口的环境，不需要安装新包。两者均不调用或试运行已出现段错误的 `torch_npu.npu_chunk_gated_delta_rule`。不要手工重试旧算子。单 token 解码仍走独立的 recurrent 算子。
-- GDN 按 `[19, 6] → [1, 1] → [65, 1] → [1, 1] → [1, 1]` 连续写回状态。每一步的最小输出余弦和状态余弦都应大于 0.99。用 `result.json` 的 `operators` 核对四个子进程的 `returncode`、`exit_code` 和异常时的 `signal`，结合各自的 `.log` 和 `.log.stderr` 定位失败。负返回码表示信号终止，例如 `-11` 对应 `SIGSEGV` 和 shell 退出码 `139`。脚本对算子子进程启用了 Python 故障栈记录。
+- 用 `gdn.log` 确认预填充实际选择的后端。`fla_npu.chunk64` 使用镜像已有的独立 A3 FLA 接口，`torch.chunk64` 使用当前设备上的分块张量运算。后者用于缺少兼容接口的环境，不需要安装新包。两者均不调用或试运行已出现段错误的 `torch_npu.npu_chunk_gated_delta_rule`。不要手工重试旧算子。
+- 解码优先使用 `fla_npu.recurrent`，按 A3 FLA 的要求在每条序列的长度前加一个公共起始偏移 0。两条单 token 请求应得到 `[0, 1, 1]` 和槽位 `[0, 1]`，单条请求应得到 `[0, 1]` 和槽位 `[0]`。递归状态沿用 FP32。若接口缺失或签名不兼容，解码使用当前分块后端。执行失败或数值不合格时直接报错。检查 `result.json` 中 `versions.flash-linear-attention-npu-a3`，仅凭 `fla-npu` 为空无法判断模块是否可用。
+- GDN 按 `[19, 6] → [1, 1] → [65, 1] → [1, 1] → [1, 1] → [1]` 连续写回状态。每步、每条请求的最小输出余弦和状态余弦都应大于 0.99，测试数据对应的每个状态槽都应有变化。用 `result.json` 的 `operators` 核对四个子进程的 `returncode`、`exit_code` 和异常时的 `signal`，结合各自的 `.log` 和 `.log.stderr` 定位失败。负返回码表示信号终止，例如 `-11` 对应 `SIGSEGV` 和 shell 退出码 `139`。脚本对算子子进程启用了 Python 故障栈记录。
 - `result.json` 为 `smoke_passed` 表明功能检查通过，未验证外部基线一致性。若已有获准的可信参考输出，可额外进行准确性对照。无需另起其他引擎。
 - 若为 `failed`，检查对应步骤的 `.log`、`.stderr`、`engine-run/engine.log` 和 worker 日志。记录首个失败步骤、复现条件、调用栈、源文件和行号。保留 `report.zip`，它包含控制记录和日志末尾。发生设备或进程异常时仅处理本次实验实例。
 - 复核两个 worker 的 PID、最近的 `core.plan`、实际加载清单和权重读取日志。若证据不足则标明未测。检查日志中各 worker 的 `npu_eager`、图模式 `off`、空图桶和预期昇腾实现。脚本只在临时副本中加入标记。
