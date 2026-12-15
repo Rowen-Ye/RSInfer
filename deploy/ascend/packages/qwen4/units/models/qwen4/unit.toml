@@ -1,0 +1,16 @@
+[unit]
+id = "models.qwen4"
+kind = "logic"
+process = ["worker"]
+entry = "models.qwen4.unit:Unit"
+
+[provides]
+services = ["model@1"]
+
+[requires]
+services = ["state.weights@1", "state.holder@1", "state.kv.paged@1", "state.swa.slots@1",
+            "layers.embedding@1", "layers.qwen4@1", "comm.group@1"]
+
+[reads]
+config = ["model.hf_config", "model.dtype", "state.kv.page_size", "state.kv.dtype", "spec.algorithm",
+          "batch.max_rows", "batch.max_context_len", "holder.max_slots"]

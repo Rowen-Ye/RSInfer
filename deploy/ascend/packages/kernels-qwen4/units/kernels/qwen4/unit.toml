@@ -1,0 +1,8 @@
+[unit]
+id = "kernels.qwen4"
+kind = "logic"
+process = ["worker"]
+entry = "kernels.qwen4.unit:Unit"
+
+[requires]
+services = ["kernels.catalog@1"]

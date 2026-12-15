@@ -66,11 +66,13 @@ class Mark:
     is passed when the device gets there; on the CPU, where that work runs inside ``submit``, the
     host clock when it is made."""
 
-    def __init__(self, device: torch.device, event: torch.cuda.Event | None = None) -> None:
-        self.event = (event if event is not None else torch.cuda.Event(enable_timing=True)) if device.type == "cuda" else None
+    def __init__(self, device: torch.device, event: Any = None) -> None:
+        runtime: Any = getattr(torch, device.type) if device.type in ("cuda", "npu") else None
+        self.event = (event if event is not None else runtime.Event(enable_timing=True)) if runtime is not None else None
         self.at = 0.0
         if self.event is not None:
-            self.event.record(torch.cuda.current_stream(device))
+            assert runtime is not None
+            self.event.record(runtime.current_stream(device))
         else:
             self.at = time.perf_counter()
 
@@ -169,8 +171,9 @@ class PyTorchExecutor:
                  spec: Speculative | None = None, idle: Callable[[], None] | None = None,
                  stepped: Callable[[], None] | None = None, cache: HostCache | StoreAttachment | None = None,
                  *, spec_plugin: SpecPlugin | None = None,
-                 spec_track_kinds: Sequence[str] | None = None) -> None:
+                 spec_track_kinds: Sequence[str] | None = None, npu_decode_io: bool = False) -> None:
         self.platform, self.batch, self.plans, self.sampler, self.stores = platform, batch, plans, sampler, stores
+        self.npu_decode_io = npu_decode_io
         self.cache = cache
         """The host tier of the prefix cache (``state.host_cache@1``), attached to ``stores``."""
         self.spec = spec
@@ -318,6 +321,8 @@ class PyTorchExecutor:
         if reason:
             return Resync(reason)
         end, previous = self._mark(device), self.last_end
+        if device.type == "npu":
+            end.wait()
         self.last_end = end
         return Step([], torch.empty(0, dtype=torch.int64), epoch, (time.perf_counter() - start) * 1e6, begin, end,
                     previous, torch.empty(0))
@@ -486,6 +491,7 @@ class PyTorchExecutor:
             else:
                 next_token_ids = torch.empty(0, dtype=torch.int32, device=device)
         tokens = next_token_ids
+        defer_npu_wait = False
         if device.type == "cuda":  # async_d2h: into pinned memory, without waiting for the device
             if counts is None and next_token_ids.ndim == 1:
                 n_out = next_token_ids.shape[0]
@@ -506,8 +512,21 @@ class PyTorchExecutor:
             else:
                 tokens = torch.empty(next_token_ids.shape, dtype=next_token_ids.dtype, pin_memory=True)
                 tokens.copy_(next_token_ids, non_blocking=True)
+        elif device.type == "npu":
+            if self.npu_decode_io and plan.phase == "decode" and counts is None:
+                # Each in-flight Step owns its host buffer. The end event covers both
+                # this transfer and the state copies. Step.finish waits before reading.
+                tokens = torch.empty_like(next_token_ids, device="cpu", pin_memory=True)
+                tokens.copy_(next_token_ids, non_blocking=True)
+                defer_npu_wait = True
+            else:
+                tokens = next_token_ids.to("cpu")
+                if counts is not None:
+                    counts = counts.to("cpu")
         self._copies(state, "after")
         end, previous = self._mark(device), self.last_end
+        if device.type == "npu" and not defer_npu_wait:
+            end.wait()
         self.last_end = end
         host_us = (time.perf_counter() - start) * 1e6
         return Step(rows, tokens, epoch, host_us, begin, end, previous, logits, counts, sample_mask)
@@ -579,7 +598,8 @@ class Unit:
         cache = ctx.get("state.host_cache@1")
         executor = PyTorchExecutor(ctx.platform, batch, plans, sampler, stores, spec,
                                    idle if eager_idle is not None else None, getattr(model, "stepped", None), cache,
-                                   spec_plugin=spec_plugin, spec_track_kinds=spec_track_kinds)
+                                   spec_plugin=spec_plugin, spec_track_kinds=spec_track_kinds,
+                                   npu_decode_io=bool(config.get("executor.npu_decode_io")))
         if cache is not None:
             if isinstance(_unwrap(cache), StoreAttachment):
                 attach_ctx = StoreAttachContext(stores, model.assembly.states, executor.synchronize)

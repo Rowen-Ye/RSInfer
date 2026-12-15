@@ -18,6 +18,7 @@ KNOWN_RUNTIMES = (
     "flashinfer",
     "tilelang",
     "mooncake",
+    "torch_npu",
 )
 """Baseline accelerator runtimes probed even before a package catalog is loaded; additional
 package-declared ``compat.python_packages`` are probed dynamically via ``probe_runtime_packages``
@@ -147,7 +148,12 @@ def profile_matches_local_host(profile: TargetProfile) -> bool:
         try:
             import torch
 
-            if torch.cuda.is_available():
+            if profile.device.lower() == "npu":
+                importlib.import_module("torch_npu")
+                npu = getattr(torch, "npu", None)
+                if npu is not None and npu.is_available():
+                    local_device = "npu"
+            elif torch.cuda.is_available():
                 local_device = "cuda"
         except Exception:  # noqa: BLE001
             pass
@@ -216,13 +222,25 @@ def probe_environment(
         except Exception:  # noqa: BLE001
             pass
 
+    if device == "npu" and arch is None or device is None and detected_device == "cpu":
+        try:
+            import torch
+
+            importlib.import_module("torch_npu")
+            npu = getattr(torch, "npu", None)
+            if npu is not None and npu.is_available():
+                detected_device = "npu"
+                detected_arch = str(npu.get_device_name(0)).lower()
+        except Exception:  # noqa: BLE001
+            pass
+
     final_device = (device or detected_device).lower()
     if final_device == "cpu":
         final_arch = ""
         final_cuda = ""
     else:
         final_arch = (arch if arch is not None else detected_arch).lower()
-        final_cuda = (cuda if cuda is not None else cuda_ver).strip()
+        final_cuda = (cuda if cuda is not None else cuda_ver).strip() if final_device == "cuda" else ""
 
     runtimes: set[str] = set()
     if detect_runtimes:
@@ -257,8 +275,9 @@ def merge_profile(
         final_arch = ""
         final_cuda = ""
     else:
-        final_arch = (arch if arch is not None else base.arch).lower()
-        final_cuda = (cuda if cuda is not None else base.cuda_version).strip()
+        inherited_arch = base.arch if final_device == base.device else ""
+        final_arch = (arch if arch is not None else inherited_arch).lower()
+        final_cuda = (cuda if cuda is not None else base.cuda_version).strip() if final_device == "cuda" else ""
     runtimes = set() if clear_runtimes else set(base.runtimes)
     runtimes.update(r.strip() for r in with_runtimes if r.strip())
     runtimes.difference_update(r.strip() for r in without_runtimes if r.strip())

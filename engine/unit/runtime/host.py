@@ -101,6 +101,10 @@ def make_platform(spec: ProcSpec) -> Platform:
         from platforms.cuda_graph import CudaGraphPlatform
 
         return CudaGraphPlatform()
+    if spec.platform == "npu_eager":
+        from platforms.npu_eager import NpuEagerPlatform
+
+        return NpuEagerPlatform()
     raise ValueError(f"unknown platform {spec.platform!r}")
 
 

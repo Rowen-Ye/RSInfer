@@ -1,0 +1,12 @@
+# Check these in an isolated clone of the working A3 runtime.
+# Do not replace the existing CANN, HCCL, torch or torch_npu stack.
+msgspec>=0.19
+pyzmq>=26
+safetensors>=0.5
+transformers>=5,<6
+jinja2>=3.1
+fastapi>=0.115
+uvicorn>=0.30
+pytest>=8
+httpx>=0.27
+# Optional for this smoke run: pytest-timeout (per-test watchdog), hypothesis (full suite).

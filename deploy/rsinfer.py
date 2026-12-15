@@ -269,12 +269,27 @@ def rank_gpus(args: argparse.Namespace) -> list[int]:
             gpus = [int(g) for g in args.gpus.split(",")]
         except ValueError:
             raise SystemExit(f"--gpus {args.gpus!r}: physical GPU indices separated by commas") from None
-        if args.gpu is not None or args.ranks not in (1, len(gpus)) or args.device != "cuda":
+        if args.gpu is not None or args.ranks not in (1, len(gpus)) or args.device == "cpu":
             raise SystemExit("--gpus names one GPU a worker: not with --gpu, another --ranks, or --device cpu")
+        if args.device == "npu" and (any(g < 0 for g in gpus) or len(set(gpus)) != len(gpus)):
+            raise SystemExit("NPU device indices must be distinct and nonnegative")
         return gpus
     if args.ranks < 1:
         raise SystemExit("--ranks must be at least 1")
+    if args.device == "npu":
+        device = args.gpu if args.gpu is not None else 0
+        if device < 0:
+            raise SystemExit("NPU device index must be nonnegative")
+        return [device] * args.ranks
     return [worker_gpu(args.gpu) if args.device == "cuda" else 0] * args.ranks
+
+
+def execution_platform(args: argparse.Namespace) -> str:
+    if args.device == "npu":
+        if args.cuda_graph == "required":
+            raise SystemExit("npu_eager does not support required CUDA graphs")
+        return "npu_eager"
+    return "cuda_graph" if args.device == "cuda" and args.cuda_graph != "off" else "torch_eager"
 
 
 def worker(rank: int) -> dict[str, Any]:
@@ -318,6 +333,7 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     from core.common.ids import HostId
     from core.supervisor import HostSpec, Mesh, RankPlacement, RoleSpec, Topology
 
+    platform = execution_platform(args)
     model = Path(args.model).resolve()
     cfg = read_config(model)
     run = args.run.resolve()
@@ -378,7 +394,6 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     args.dummy = not weights
     cuda = args.device == "cuda"
     host = HostId(HOST)
-    graphs = cuda and args.cuda_graph != "off"
     # Several workers are data parallel: each has requests of its own (a scheduling domain). Whether
     # they also share the model between them (expert parallel) is the model family's (its recipe).
     args.rank_gpus = rank_gpus(args)
@@ -388,9 +403,9 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         mesh=Mesh({"tp": 1} if ranks == 1 else {"dp": ranks}),
         placement=[RankPlacement(rank, host, gpu) for rank, gpu in enumerate(args.rank_gpus)],
         roles=[RoleSpec("frontend", [], hosts=[host]), RoleSpec("sched", [], hosts=[host], leads_epochs=True),
-               RoleSpec("worker", workers, per_rank=True, platform="cuda_graph" if graphs else "torch_eager",
+               RoleSpec("worker", workers, per_rank=True, platform=platform,
                         platform_options={"cuda": 1} if cuda else {},
-                        env=dict(getattr(recipe, "WORKER_ENV", {})) if cuda else {})])
+                        env=dict(getattr(recipe, "WORKER_ENV", {})) if args.device != "cpu" else {})])
     config: dict[str, Any] = {
         # frontend
         "frontend.model": args.served_model_name or recipe.SERVED_NAME,
@@ -432,11 +447,10 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
 
 
 def serve_command(args: argparse.Namespace, topo: Path, config: Path, tunables: dict[str, float]) -> list[str]:
-    graphs = args.device == "cuda" and args.cuda_graph != "off"
     return [sys.executable, "-m", "core.control", "serve", "--source", str(args.source.resolve()), "--topology", str(topo),
             "--state-dir", str(args.run.resolve() / "control"), "--host", HOST, "--bind", args.control_host,
             "--config", str(config), "--spawn-agents", "--platform",
-            json.dumps({"name": "cuda_graph" if graphs else "torch_eager"}), "--tunables", json.dumps(tunables),
+            json.dumps({"name": execution_platform(args)}), "--tunables", json.dumps(tunables),
             "--proc-tunables", json.dumps(args.proc_tunables)]
 
 
@@ -1083,10 +1097,10 @@ def _serve_options(s: argparse.ArgumentParser, *, workspace: Path | None = None)
     for entry in _installed_recipes(workspace):
         entry.module.add_arguments(s.add_argument_group(f"{entry.module.NAME} models"))
     d = s.add_argument_group("device and memory")
-    d.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
-    d.add_argument("--gpu", type=int, help="the worker's CUDA device, by physical index (default: the first of "
-                   "CUDA_VISIBLE_DEVICES, else 0)")
-    d.add_argument("--gpus", help="several workers, one on each of these CUDA devices (physical indices separated by "
+    d.add_argument("--device", choices=("cuda", "cpu", "npu"), default="cuda")
+    d.add_argument("--gpu", type=int, help="CUDA physical index or NPU index within the inherited visible devices "
+                   "(default: the first of CUDA_VISIBLE_DEVICES for CUDA, else 0)")
+    d.add_argument("--gpus", help="several workers, one on each of these devices (CUDA physical or NPU visible indices separated by "
                    "commas): each serves requests of its own (data parallel), and model families that shard weights "
                    "across ranks do so per their recipe")
     d.add_argument("--ranks", type=int, default=1, help="that many workers on one device (--gpu, or the CPU): for "

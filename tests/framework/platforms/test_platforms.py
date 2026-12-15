@@ -3,6 +3,9 @@ how a process picks its platform."""
 
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -25,8 +28,8 @@ def platform(request: pytest.FixtureRequest) -> Platform:
 
 
 def test_every_platform_name_has_a_maker() -> None:
-    # The real CUDA platform is exercised explicitly in tests/gpu/test_cuda_graph.py.
-    assert set(MAKERS) | {"cuda_graph"} == set(PLATFORMS)
+    # Accelerator platforms have explicit hardware tests under tests/gpu/.
+    assert set(MAKERS) | {"cuda_graph", "npu_eager"} == set(PLATFORMS)
 
 
 def test_a_buffer_has_the_shape_dtype_and_size_asked_for(platform: Platform) -> None:
@@ -172,3 +175,52 @@ def test_a_process_runs_on_the_platform_its_spec_names(monkeypatch: pytest.Monke
         make_platform(spec("torch_eager", {"cuda": 1}, gpus=[0]))
     with pytest.raises(ValueError, match="unknown platform"):
         make_platform(spec("tpu"))
+
+
+def test_npu_platform_requires_its_runtime_instead_of_using_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    from platforms.npu_eager import NpuEagerPlatform
+
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+    with pytest.raises(RuntimeError, match="torch_npu"):
+        NpuEagerPlatform()
+
+
+@pytest.mark.parametrize("available,count", [(False, 0), (True, 0)])
+def test_npu_platform_rejects_an_unavailable_device(
+    monkeypatch: pytest.MonkeyPatch, available: bool, count: int,
+) -> None:
+    from platforms.npu_eager import NpuEagerPlatform
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(__version__="test"))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_available=lambda: available, device_count=lambda: count),
+                        raising=False)
+    with pytest.raises(RuntimeError, match="no NPU device"):
+        NpuEagerPlatform()
+
+
+def test_a_process_selects_npu_without_advertising_cuda_or_graphs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from platforms.npu_eager import NpuEagerPlatform
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(__version__="test"))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(
+        is_available=lambda: True, device_count=lambda: 2,
+        get_device_name=lambda index: f"Ascend-{index}",
+        get_device_properties=lambda index: SimpleNamespace(total_memory=64 << 30),
+    ), raising=False)
+    spec = ProcSpec(PROC, Identity("i"), ProcessPlan(PROC, Identity("i"), []), "control", "127.0.0.1",
+                    gpus=[0], platform="npu_eager")
+    platform = make_platform(spec)
+    assert isinstance(platform, NpuEagerPlatform)
+    assert [(d.index, d.name, d.total_bytes, d.capabilities) for d in platform.devices()] == [
+        (0, "Ascend-0", 64 << 30, ["npu"]), (1, "Ascend-1", 64 << 30, ["npu"]),
+    ]
+    assert platform.info().name == "npu_eager"
+    assert platform.info().versions["device"] == "npu"
+    assert platform.info().versions["torch_npu"] == "test"
+    for invalid in (-1, 2):
+        with pytest.raises(ValueError, match="no device"):
+            platform.alloc(4, invalid)
+        with pytest.raises(ValueError, match="no device"):
+            platform.synchronize(invalid)
+    with pytest.raises(NotImplementedError, match="eagerly"):
+        platform.graph()

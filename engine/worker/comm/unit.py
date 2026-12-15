@@ -3,7 +3,7 @@ The ranks of a group compute each step together: with expert or tensor paralleli
 a shard of each layer, and ranks synchronize through collective operations.
 
 Uses ``torch.distributed``: the default group over gloo (via ``comm.rendezvous``), and with
-``comm.device_backend = nccl`` a device group over the same ranks (``Group.device_group``).
+``comm.device_backend = nccl/hccl`` a device group over the same ranks (``Group.device_group``).
 
 A process joins once. ``torch.distributed``'s default group is the process's, not this unit's: a
 reload of this unit finds it joined and keeps it, and a change of the group's size or rendezvous
@@ -28,7 +28,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-BACKENDS = ("gloo", "nccl")
+BACKENDS = ("gloo", "nccl", "hccl")
 
 
 class Group:
@@ -37,7 +37,7 @@ class Group:
     def __init__(self, size: int = 1, rank: int = 0, device_group: Any = None) -> None:
         self.size, self.rank = size, rank
         self.device_group = device_group
-        """The ``ProcessGroup`` for tensors where they are (NCCL); ``None``: they go through the host."""
+        """The ``ProcessGroup`` for tensors where they are (NCCL or HCCL); ``None``: they go through the host."""
         self.collectives = 0
         """How many ``gather`` and ``reduce`` calls this rank made: equal on every rank after a step."""
 
@@ -69,7 +69,7 @@ class Group:
         if self.size == 1:
             return tensor
         self.collectives += 1
-        if self.device_group is not None and tensor.is_cuda:
+        if self.device_group is not None and tensor.device.type in ("cuda", "npu"):
             out = tensor.clone()
             dist.all_reduce(out, group=self.device_group)
             return out
@@ -79,7 +79,7 @@ class Group:
 
     def _all_gather(self, tensor: torch.Tensor) -> torch.Tensor:
         """``[size * n, ...]``: every rank's ``tensor`` ``[n, ...]``, in rank order."""
-        if self.device_group is not None and tensor.is_cuda:
+        if self.device_group is not None and tensor.device.type in ("cuda", "npu"):
             out = torch.empty(self.size * tensor.shape[0], *tensor.shape[1:], dtype=tensor.dtype, device=tensor.device)
             dist.all_gather_into_tensor(out, tensor.contiguous(), group=self.device_group)
             return out
@@ -108,10 +108,20 @@ def join(size: int, rank: int, rendezvous: str, device_backend: str, timeout_s: 
         dist.init_process_group(backend="gloo", init_method=rendezvous, rank=rank, world_size=size,
                                 timeout=datetime.timedelta(seconds=timeout_s))
     device_group = None
-    if device_backend == "nccl":
-        device_group = dist.new_group(list(range(size)), backend="nccl")
-        # NCCL builds its communicator at the first collective: now, not inside a step.
-        dist.all_reduce(torch.zeros(1, device="cuda"), group=device_group)
+    if device_backend in ("nccl", "hccl"):
+        device_group = dist.new_group(list(range(size)), backend=device_backend,
+                                      timeout=datetime.timedelta(seconds=timeout_s))
+        if device_group is None or isinstance(device_group, int):
+            raise RuntimeError(f"rank {rank} did not join the {device_backend} device group")
+        # Warm up before publishing the group. No unit cleanup is registered yet.
+        try:
+            dist.all_reduce(torch.zeros(1, device="npu" if device_backend == "hccl" else "cuda"), group=device_group)
+        except BaseException as exc:
+            try:
+                dist.destroy_process_group(device_group)
+            except Exception as cleanup:
+                exc.add_note(f"device group cleanup failed: {cleanup}")
+            raise
     return Group(size, rank, device_group)
 
 

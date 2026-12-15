@@ -1,0 +1,11 @@
+[unit]
+id = "kernels.qwen4_npu"
+kind = "logic"
+process = ["worker"]
+entry = "kernels.qwen4_npu.unit:Unit"
+
+[requires]
+services = ["kernels.catalog@1"]
+
+[config]
+"qwen4.gdn_decode_window" = { type = "bool", default = false, binding = "startup", doc = "Construct GDN convolution windows directly for one token per lane." }

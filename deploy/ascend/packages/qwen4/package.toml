@@ -1,0 +1,29 @@
+[package]
+name = "qwen4"
+version = "0.1.0"
+category = "model"
+description = "Qwen4-35B-A3B ModelSlim W4A8 text decoder, paged attention, recurrent slots and TP/EP."
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "npu"]
+
+[provides]
+services = ["model@1", "layers.qwen4@1"]
+capabilities = ["model@1", "model.qwen4@1"]
+models = ["Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"]
+
+[requires]
+packages = ["state-kv-paged", "state-swa-slots", "layers-common>=0.1.1", "kernels-qwen4"]
+capabilities = ["policy.order@1", "policy.compose@1", "op.pack.base@1", "op.pack.qwen4@1"]
+
+[recommends]
+packages = ["kernels-qwen4-npu"]
+
+[entry]
+units_root = "units"
+recipe = "recipe.py"
+
+[verify]
+pytest = ["tests/test_layout.py", "tests/test_decoder.py"]

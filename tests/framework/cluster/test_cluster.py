@@ -107,6 +107,77 @@ def test_child_env_replaces_only_where_code_comes_from(tmp_path: Path) -> None:
     assert (env["CUDA_VISIBLE_DEVICES"], env["EXTRA"], env["HOME"]) == ("2,3", "1", "/home/u")
 
 
+@pytest.mark.parametrize("visible,devices,expected", [
+    (None, [0, 2], "0,2"), ("2,5,7", [0, 2], "2,7"), ("5", [0], "5"),
+])
+def test_npu_child_env_preserves_parent_device_mapping(
+    tmp_path: Path, visible: str | None, devices: list[int], expected: str,
+) -> None:
+    w = proc("host-a", "worker", 0)
+    spec = ProcSpec(w, Identity("i"), ProcessPlan(w, Identity("i"), []), "control", "addr",
+                    gpus=devices, platform="npu_eager")
+    environ = {"PYTHONPATH": "/old", "ASCEND_VISIBLE_DEVICES": "container-mask"}
+    if visible is not None:
+        environ["ASCEND_RT_VISIBLE_DEVICES"] = visible
+    env = child_env(environ, spec, tmp_path / "engine")
+    assert env["ASCEND_RT_VISIBLE_DEVICES"] == expected
+    assert env["ASCEND_VISIBLE_DEVICES"] == "container-mask"
+    assert env["CUDA_VISIBLE_DEVICES"] == ""
+    assert env["PYTHONPATH"] == str(tmp_path / "engine")
+
+
+@pytest.mark.parametrize("visible,devices", [
+    ("5", [1]), ("", [0]), (None, [-1]), (None, [0, 0]), (None, []), ("5,5", [0]),
+])
+def test_npu_child_env_rejects_invalid_device_allocations(
+    tmp_path: Path, visible: str | None, devices: list[int],
+) -> None:
+    w = proc("host-a", "worker", 0)
+    spec = ProcSpec(w, Identity("i"), ProcessPlan(w, Identity("i"), []), "control", "addr",
+                    gpus=devices, platform="npu_eager")
+    environ = {} if visible is None else {"ASCEND_RT_VISIBLE_DEVICES": visible}
+    with pytest.raises(ValueError, match="NPU|device"):
+        child_env(environ, spec, tmp_path / "engine")
+
+
+@pytest.mark.parametrize("visible,devices", [
+    ("1, 2,3", [1]), ("1,2 ", [0]), ("２,３", [0]), ("5,2,7", [0]),
+    (None, [2, 0]), ("1,5,7", [2, 0]),
+])
+def test_npu_child_env_rejects_masks_that_runtime_would_truncate_or_reject(
+    tmp_path: Path, visible: str | None, devices: list[int],
+) -> None:
+    w = proc("host-a", "worker", 0)
+    spec = ProcSpec(w, Identity("i"), ProcessPlan(w, Identity("i"), []), "control", "addr",
+                    gpus=devices, platform="npu_eager")
+    environ = {} if visible is None else {"ASCEND_RT_VISIBLE_DEVICES": visible}
+    with pytest.raises(ValueError, match="NPU|device"):
+        child_env(environ, spec, tmp_path / "engine")
+
+
+def test_npu_invalid_device_mapping_returns_failed_before_spawning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("invalid NPU allocation reached process launch")
+
+    async def main() -> None:
+        monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "5")
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
+        agent = NodeAgent(host=HostId("host-a"), address="127.0.0.1", supervisor="unused",
+                          snapshot_root=tmp_path / "snapshots", run_root=tmp_path / "runs",
+                          platform=PlatformInfo("npu_eager"), tun=AgentTunables())
+        (tmp_path / "snapshots" / "i").mkdir(parents=True)
+        w = proc("host-a", "worker", 0)
+        spec = ProcSpec(w, Identity("i"), ProcessPlan(w, Identity("i"), []), "unused", "127.0.0.1",
+                        gpus=[1], platform="npu_eager")
+        result = await agent.spawn(spec)
+        assert isinstance(result, Failed) and result.has_code("agent.invalid_devices")
+        assert not (tmp_path / "runs").exists()
+
+    run(main())
+
+
 def test_materialize_reuses_blobs_and_never_leaves_half_snapshots(tmp_path: Path) -> None:
     async def main() -> None:
         async with cluster(tmp_path, ["host-a"]) as c:

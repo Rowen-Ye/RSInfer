@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -81,8 +81,8 @@ class TorchVirtualRange:
 @dataclass(eq=False)
 class TorchStream:
     device: int
-    raw: torch.cuda.Stream | None
-    """The device's current CUDA stream; ``None`` on the CPU."""
+    raw: Any
+    """The accelerator's current stream; ``None`` on the CPU."""
 
 
 class TorchEagerPlatform:

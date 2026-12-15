@@ -1,0 +1,16 @@
+[unit]
+id = "layers.qwen4"
+kind = "logic"
+process = ["worker"]
+entry = "layers.qwen4.unit:Unit"
+
+[provides]
+services = ["layers.qwen4@1"]
+
+[requires]
+services = ["kernels.catalog@1", "state.kv.paged@1", "state.swa.slots@1", "comm.group@1"]
+
+[config]
+"qwen4.backend" = { type = "str", default = "reference", binding = "startup", doc = "Qwen4 backend selected by the recipe" }
+"qwen4.prefill_backend" = { type = "str", default = "", binding = "startup", doc = "Optional prefill backend override" }
+"qwen4.decode_backend" = { type = "str", default = "", binding = "startup", doc = "Optional decode backend override" }

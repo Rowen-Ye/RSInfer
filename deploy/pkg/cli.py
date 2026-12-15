@@ -81,8 +81,8 @@ class _CandidateVerifyFailed(Exception):
 
 
 def _add_profile_flags(parser: argparse.ArgumentParser, *, allow_reprobe: bool = False) -> None:
-    parser.add_argument("--device", choices=("cpu", "cuda"), default=None, help="Target device override (default: probe or inherit)")
-    parser.add_argument("--arch", default=None, help="Target GPU SM arch override, e.g. sm90, sm100, sm103")
+    parser.add_argument("--device", choices=("cpu", "cuda", "npu"), default=None, help="Target device override (default: probe or inherit)")
+    parser.add_argument("--arch", default=None, help="Target architecture override, e.g. sm100 or an Ascend device name")
     parser.add_argument("--cuda", default=None, help="Target CUDA version override, e.g. 12.8, 13.2")
     parser.add_argument("--with-runtime", action="append", default=[],
                         help="Pretend runtime package is available (e.g. triton, flashinfer, tilelang)")

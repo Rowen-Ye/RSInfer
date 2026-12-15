@@ -93,7 +93,23 @@ def child_env(environ: Mapping[str, str], spec: ProcSpec, code_root: Path) -> di
            if k not in CODE_SOURCE_VARS and k != "CUDA_VISIBLE_DEVICES"}
     env["PYTHONPATH"] = str(code_root)
     env["PYTHONDONTWRITEBYTECODE"] = "1"  # snapshots are read-only
-    env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in spec.gpus)
+    if spec.platform == "npu_eager":
+        devices = spec.gpus
+        if not devices or any(d < 0 for d in devices) or any(a >= b for a, b in zip(devices, devices[1:])):
+            raise ValueError("NPU allocation needs strictly increasing nonnegative device indices")
+        visible = environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        if visible is not None:
+            tokens = visible.split(",")
+            if not all(token.isascii() and token.isdecimal() for token in tokens):
+                raise ValueError("invalid parent NPU visible device list")
+            allowed = [int(token) for token in tokens]
+            if any(a >= b for a, b in zip(allowed, allowed[1:])) or any(d >= len(allowed) for d in devices):
+                raise ValueError("NPU allocation is outside the strictly increasing parent visible devices")
+            devices = [allowed[d] for d in devices]
+        env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(str(d) for d in devices)
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in spec.gpus)
     return env
 
 
@@ -252,6 +268,10 @@ class NodeAgent:
         if not snapshot.is_dir():
             return fail(COMPONENT, "spawn", f"identity {spec.identity} is not materialized",
                         subject=str(spec.proc), code="agent.not_materialized")
+        try:
+            env = child_env(os.environ, spec, snapshot / "engine")
+        except ValueError as exc:
+            return fail(COMPONENT, "spawn", str(exc), subject=str(spec.proc), code="agent.invalid_devices")
         run_dir = self.run_root / f"{spec.proc.role}-{spec.proc.index}-{next(self._runs)}"
         run_dir.mkdir(parents=True)
         spec_path = run_dir / "spec.msgpack"
@@ -259,7 +279,7 @@ class NodeAgent:
         log = open(run_dir / "log", "wb")  # noqa: SIM115 - owned by the child
         process = await asyncio.create_subprocess_exec(
             self.python, "-P", "-s", "-m", "unit.runtime.host", str(spec_path),
-            cwd=run_dir, env=child_env(os.environ, spec, snapshot / "engine"),
+            cwd=run_dir, env=env,
             stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=log,
             preexec_fn=_die_with_parent,
         )

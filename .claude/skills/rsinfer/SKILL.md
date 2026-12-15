@@ -19,6 +19,7 @@ description: Working in the RSInfer repository - where each component, unit, tes
 | `.github/workflows/ci.yml`、`.github/scripts/framework_changed.py` | CI：`uv sync --python 3.12 --extra cpu`、`uv run pyright`、`uv run pytest -n 8`。CI 里设 `OMP_NUM_THREADS=1`，避免多核机器上每个引擎进程的 torch 都按核数开线程导致并发测试互相拖超时。PR 每次 push 只跑一遍；push 只在 `master` 上触发。PR 和 push 没碰框架本体（`engine/framework.toml` 列出的模块）、`tests/framework/`、共用的测试设置、依赖和 `.github/` 时，跳过 `tests/framework/` |
 | `pyproject.toml`、`uv.lock` | 依赖与 pytest / pyright 配置 |
 | `.claude/skills/rsinfer/SKILL.md` | 本文件：目录地图与热改开发。Claude Code 按 skill 自动加载，其他 agent 照 AGENTS.md 的指引读它。用户同意为它新开 `.claude/` |
+| `deploy/ascend/` | Qwen4-35B-A3B 的本地模型包、通用参考核与 A3 算子包在 `packages/`。用 `assemble.py` 装配隔离工作区，`check_weights.py` 校验 ModelSlim 分片，`validate.py` 验证 eager、对拍、热改及回滚。远程功能验收步骤见 `deploy/ascend/README.md`，Windows 端任务见 `deploy/ascend/Windows-Agent-Prompt.md` |
 | `deploy/` | 部署与包管理工具，不属于 pytest，用户同意为它新开这个顶层目录。`bin/rsinfer`：便捷启动脚本；`rsinfer.py`：主命令行（`serve` / `status` / `stop` / `sleep` / `wake` / `control` / `chat` / `complete` / `checkpoint` / `pkg`）；`pkg/`：模块化包管理器（详见 [`rsinfer-packages` skill](../rsinfer-packages/SKILL.md)）；`models/hf.py`：各模型包 `recipe.py` 共用的 HF 配置读取与截层工具；说明见 `deploy/README.md`；在 pyright 的范围内 |
 
 ### `engine/`
@@ -36,7 +37,7 @@ description: Working in the RSInfer repository - where each component, unit, tes
 | `engine/core/change/` | 变更事务：协调者、参与者、事件日志、blob 存储、队列；`build.py` 是单元构建步骤跑在里面的那个进程 | `change.md` |
 | `engine/core/control/` | 控制面进程（`python -m core.control serve`）、控制接口的消息和客户端（`python -m core.control.client`） | `control-plane.md` |
 | `engine/unit/runtime/` | 单元运行时：加载 / 重载 / 撤销、`ProcessHost`、注册表、静态 import 图 | `unit-runtime.md` |
-| `engine/platforms/` | 平台接口 `base.py`；CI 用的 `fake/`；真张量、只做 eager 的 `torch_eager/`（CPU 或进程自己的 CUDA 卡）；`cuda_graph/` 复用 torch 分配并提供进程 capture stream、warm-up、capture/replay/close。合法平台名 `PLATFORMS`（`__init__.py`），由拓扑角色的 `platform` 决定 | `platform.md`、`cuda-graph.md` |
+| `engine/platforms/` | 平台接口 `base.py`；CI 用的 `fake/`；真张量、只做 eager 的 `torch_eager/`（CPU 或进程自己的 CUDA 卡）；`cuda_graph/` 提供 CUDA capture/replay；`npu_eager/` 按需加载 torch_npu，复用 torch buffer，在昇腾上执行 eager，不提供图能力。合法平台名 `PLATFORMS`（`__init__.py`），由拓扑角色的 `platform` 决定 | `platform.md`、`cuda-graph.md`、`deploy/ascend/README.md` |
 
 控制面单元（单元，不属于框架本体，不在 `framework.toml` 里）：
 
@@ -66,7 +67,7 @@ worker 里的通用运行骨架单元（位于核心仓库 `engine/`，`stage2-c
 | `engine/core/state/weights/` | `core.state.weights`（`state.weights@1`）：参数存储、safetensors 读取（支持可选 `SelectiveWeightLoader` 过滤与切片）、dummy 权重、`refit` |
 | `engine/core/state/holder/` | `core.state.holder`（`state.holder@1`）：按设备内存预算统一规划各状态池容量（支持 `extra_item_bytes` 与 `fixed_items`），启动时定，阶段 2 不在线扩容 |
 | `engine/worker/batch/` | 持久 batch `worker.batch`（按 `req_to_token` 管理已注册的 paged 状态与各 `slots.<kind>` 映射，纯 PyTorch 向量化页写入） |
-| `engine/worker/comm/` | `worker.comm`（`comm.group@1`）：worker 在通信组里的位置（`torch.distributed`，默认 gloo，多卡并行时建卡上 nccl 组）。`comm.size = 1`（默认）时什么都不建；改组大小需重启引擎 |
+| `engine/worker/comm/` | `worker.comm`（`comm.group@1`）：worker 在通信组里的位置（`torch.distributed`，默认 gloo，多卡并行时按 `comm.device_backend` 建 NCCL 或 HCCL 组）。`comm.size = 1`（默认）时什么都不建；改组大小需重启引擎 |
 | `engine/executors/pytorch/` | `executors.pytorch`（`executor@1`）：worker 唯一的 executor，在 `torch_eager` 和 `cuda_graph` 上共用；`spec.py` 提供内置链式投机解码并支持模型通过 `model.spec_plugin`（`SpecPlugin`）挂载自定义投机算法；`state.host_cache@1` 同时支持 `StoreAttachment` 与 0.1.0 `HostCache.attach_stores` |
 | `engine/core/plan/` | `core.plan`（`plan@1`）：eager（bucket 0）与 decode/verify/draft/plugin CUDA Graph 录制和依赖守卫（`graph.py`），按 `CommitBackend`/`FetchBackend`/`SpecPlugin` 能力接口发现后端，不硬编码具体层服务名。单元加载时录制，`plan.cuda_graph` 为 `auto` / `off` / `required`；依赖变更由 `core.deps` 触发重载。启动时打印 `core.plan: {json}`（`deploy/rsinfer.py serve` 会自动将其格式化为人类可读摘要输出到 stderr） |
 | `engine/core/worker/` | worker 循环 `core.worker`（`proc.loop@1`）：读计划、交给 `executor@1`、按顺序回 `Sampled` / `Resync` / `StepFailure` |
@@ -98,6 +99,7 @@ worker 里的通用运行骨架单元（位于核心仓库 `engine/`，`stage2-c
 - `tests/__init__.py`：让 `tests` 成为包。所有测试辅助代码都用 `tests.…` 绝对导入。
 - `tests/conftest.py`：autouse 的 `_isolate_imports`，对所有测试生效：每个测试后恢复 `sys.path`、`sys.modules` 和各个包的 `__path__`（toy unit 被导入进全进程共享的 `sys.modules`；进程内的控制面会让包先去快照里找模块）。
 - `tests/framework/`：框架本体（`engine/framework.toml` 列出的模块）的测试。
+  - `platforms/ascend_checks.py`：A3 真硬件检查，显式传该文件给 pytest 执行；文件名不匹配默认收集规则，缺 NPU 时直接失败，不自动 skip。覆盖 buffer、真实执行器 prefill/decode 和 worker 平台启动，调用入口见 `deploy/ascend/README.md`。
   - `conftest.py`：`pkg`、`snapshot` fixture。
   - `support/`：通用工具 `spec`、`manifest_toml`、`write_tree`、`PROC`、`events`、`GENERIC_UNIT`。
   - `unit_runtime/`、`context/`、`ipc/`、`platforms/`、`change/`、`cluster/`：按组件划分。`ipc/test_location_transparency.py` 扫描整个 `engine/`，禁止写死本机地址或用 PID 当地址（P7）。

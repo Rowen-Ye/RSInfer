@@ -71,7 +71,8 @@ markers = [
 
 [tool.pyright]
 include = ["engine", "tests", "deploy"]
-extraPaths = ["engine", "."]
+extraPaths = ["engine", ".", "deploy/ascend/packages/qwen4/units",
+              "deploy/ascend/packages/kernels-qwen4/units", "deploy/ascend/packages/kernels-qwen4-npu/units"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 reportMissingTypeStubs = false
