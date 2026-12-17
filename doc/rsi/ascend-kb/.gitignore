@@ -1,0 +1,11 @@
+# Only the guide, template, ignore rules and reviewed shared cards belong in Git.
+/*
+!/.gitignore
+!/README.md
+!/experience-template.md
+!/private/
+!/shared/
+/private/*
+!/private/.gitignore
+/shared/*
+!/shared/ASC-*.md

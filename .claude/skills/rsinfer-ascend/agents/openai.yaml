@@ -1,0 +1,4 @@
+interface:
+  display_name: "RSInfer 昇腾调优"
+  short_description: "为昇腾 NPU 上的 RSInfer 调优检索本地经验，核对实测证据和回滚结果"
+  default_prompt: "使用 $rsinfer-ascend 从已授权的本地知识库检索与当前昇腾任务匹配的经验，结合目标环境给出一轮可验证的调优假设。"
