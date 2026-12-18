@@ -7,6 +7,8 @@ description: Working in the RSInfer repository - where each component, unit, tes
 
 规矩在 [AGENTS.md](../../../AGENTS.md)；这里是东西在哪，以及怎么在跑着的引擎上改东西。本文件的目录地图要和代码保持一致（AGENTS.md「文档是开发笔记」）。
 
+**昇腾 RSI 调优**（含离线制定优化方案）先按 [rsinfer-ascend](../rsinfer-ascend/SKILL.md) 执行。每轮先用该 Skill 的 `scripts/search.py --index` 通读当前项目全部已授权简介，再按编号查阅相关详情并验证。仅在允许写入的调优任务中归档。
+
 ## 目录地图
 
 ### 顶层
@@ -98,6 +100,7 @@ worker 里的通用运行骨架单元（位于核心仓库 `engine/`，`stage2-c
 
 - `tests/__init__.py`：让 `tests` 成为包。所有测试辅助代码都用 `tests.…` 绝对导入。
 - `tests/conftest.py`：autouse 的 `_isolate_imports`，对所有测试生效：每个测试后恢复 `sys.path`、`sys.modules` 和各个包的 `__path__`（toy unit 被导入进全进程共享的 `sys.modules`；进程内的控制面会让包先去快照里找模块）。
+- `tests/test_ascend_kb.py` 覆盖独立昇腾 Skill 的索引、详情读取、草稿归档和 Git 隔离。
 - `tests/framework/`：框架本体（`engine/framework.toml` 列出的模块）的测试。
   - `platforms/ascend_checks.py`：A3 真硬件检查，显式传该文件给 pytest 执行；文件名不匹配默认收集规则，缺 NPU 时直接失败，不自动 skip。覆盖 buffer、真实执行器 prefill/decode 和 worker 平台启动，调用入口见 `deploy/ascend/README.md`。
   - `conftest.py`：`pkg`、`snapshot` fixture。
@@ -144,7 +147,7 @@ worker 里的通用运行骨架单元（位于核心仓库 `engine/`，`stage2-c
   - `doc/evaluations/gpu-probes/`：阶段 1′ 的 GPU 探针脚本（`run.sh` 一次跑完）和原始输出 `logs/`，结论在 `doc/evaluations/gpu-probes.md`。探针用完就扔，不进骨架；不在 pyright 和 pytest 的范围内（要 GPU、torch 和第三方 kernel 库）。
 - `doc/framework-bugs/`：热改时发现的更新机制 bug 的报告，格式见其中的 `README.md`。
 - `doc/rsi/`：agent 用热更新做开发的过程记录（文件名带日期）：一次工作里实际热改了多少、冷启动了多少、为什么，以及专门对更新机制做的试验和结论。属于历史，不随代码更新。发现的 bug 仍然写进 `doc/framework-bugs/`。
-  - [`doc/rsi/ascend-kb/`](../../../doc/rsi/ascend-kb/README.md) 存放昇腾调优经验。使用独立的 [`rsinfer-ascend` Skill](../rsinfer-ascend/SKILL.md) 时，从当前项目检索已启用的条目。新草稿写入 Git 忽略的 `private/`，仅获准共享的脱敏版本放入 `shared/`。复制项目到其他机器时排除私有内容。
+  - [`doc/rsi/ascend-kb/`](../../../doc/rsi/ascend-kb/README.md) 存放昇腾调优经验。草稿和本地总览 `private/INDEX.md` 都由 Git 忽略，仅获准共享的脱敏版本放入 `shared/`。复制项目到其他机器时排除私有内容。
 - `doc/archive/`：旧版文档，不再维护。
 - `doc/figures/`：图片。
 

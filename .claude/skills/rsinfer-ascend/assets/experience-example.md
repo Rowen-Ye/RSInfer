@@ -6,6 +6,7 @@
 - 模型 = Qwen4
 - 量化 = W4A8
 - 阶段 = decode
+- 场景 = 单 token 解码，低时延
 - 标签 = GDN，短算子，卷积窗口，index_copy_，状态更新
 
 ## 经验摘要
